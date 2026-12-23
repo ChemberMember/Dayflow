@@ -9,7 +9,8 @@
     "noEmit": true,
     "types": ["node"],
     "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "../windows/src/shared/sync-types.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "../windows/src/shared/sync-types.ts", "../windows/src/shared/planner-types.ts", "../windows/src/shared/planner-logic.ts"]
 }

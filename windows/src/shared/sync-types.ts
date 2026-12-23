@@ -1,6 +1,8 @@
 // Contract shared by the desktop client, the Dayflow Sync Server and its web dashboard.
 // See docs/sync-server-design.md. Keep this file dependency-free (types + tiny pure helpers).
 
+import type { PlannerRepeat, PlannerVerdict } from './planner-types'
+
 export type SyncEntity =
   | 'card'
   | 'card_project'
@@ -10,6 +12,12 @@ export type SyncEntity =
   | 'user_doc'
   | 'project'
   | 'project_member'
+  // Planner (personal data, never part of team views). Only for servers that announce PLANNER_FEATURE.
+  | 'planner_task'
+  | 'planner_series'
+  | 'planner_suggestion'
+  | 'planner_capture'
+  | 'board_card'
 
 export type ShareLevel = 'time' | 'cards' | 'detailed'
 export type WorkspaceRole = 'owner' | 'admin' | 'member' | 'viewer'
@@ -24,7 +32,10 @@ export interface SyncChange {
   hlc: string
   deleted?: boolean
   data?: Record<string, unknown>
-  /** Cards only: per-field HLC for user-editable fields (title, category, subcategory, deleted). */
+  /**
+   * Cards: per-field HLC for user-editable fields (title, category, subcategory, deleted).
+   * Planner entities: per-group HLC, keys of PLANNER_FIELD_GROUPS plus 'deleted'.
+   */
   fieldHlc?: Record<string, string>
 }
 
@@ -140,6 +151,8 @@ export interface MeResponse {
   user: UserInfo
   devices: DeviceInfo[]
   workspaces: WorkspaceInfo[]
+  /** optional server abilities, e.g. PLANNER_FEATURE; absent on older servers */
+  features?: string[]
 }
 
 export interface GoogleExchangeRequest {
@@ -463,4 +476,186 @@ export class Hlc {
     else this.counter = 0
     this.ms = max
   }
+}
+
+// ---- Planner sync. See dayflow-windows/docs/planner-sync-design.md. ----
+
+/** Listed in MeResponse.features by servers that accept the planner entities. */
+export const PLANNER_FEATURE = 'planner/1'
+
+/**
+ * SyncChange.data for 'planner_task' (id = task uuid). Always the whole record; a change with
+ * `deleted` may carry just seriesId/seriesDay or nothing. The server's schemas are strict:
+ * verdictReason, sourceRef and mail never leave the PC, and unknown fields are rejected.
+ */
+export interface PlannerTaskData {
+  userId: string
+  title: string
+  icon: string
+  color: string
+  day: string | null
+  startMin: number | null
+  durationMin: number
+  rank: number
+  done: boolean
+  fixed: boolean
+  category: string | null
+  notes: string
+  source: 'manual' | 'mail' | 'list' | 'phone'
+  seriesId: string | null
+  seriesDay: string | null
+  verdict: PlannerVerdict | null
+  /** verdictSig (planner-logic) of the slot the verdict was given for; '' without a verdict */
+  verdictFor: string
+  createdAt: number
+}
+
+/** 'planner_series'. skipDays of both sides are united, never replaced. */
+export interface PlannerSeriesData {
+  userId: string
+  title: string
+  icon: string
+  color: string
+  startMin: number
+  durationMin: number
+  fixed: boolean
+  category: string | null
+  notes: string
+  startDay: string
+  rule: PlannerRepeat
+  skipDays: string[]
+}
+
+/** 'planner_suggestion': made on a PC only. `reason`, `sourceRef` and the email are not sent. */
+export interface PlannerSuggestionData {
+  userId: string
+  title: string
+  icon: string
+  kind: 'task' | 'event'
+  day: string | null
+  startMin: number | null
+  durationMin: number
+  fixed: boolean
+  needsResearch: boolean
+  optional: boolean
+  source: 'mail' | 'list'
+  createdAt: number
+}
+
+export type PlannerCaptureStatus = 'new' | 'claimed' | 'done' | 'failed' | 'discarded'
+
+export interface PlannerCaptureResult {
+  taskIds: string[]
+  suggestionIds: string[]
+  note: string
+}
+
+/**
+ * 'planner_capture': free text typed on the phone, turned into tasks by a PC. Created by the server.
+ * A PC claims it (POST /api/planner/capture/:id/claim) and then pushes `status` and `result`;
+ * the other fields of a pushed change are ignored.
+ */
+export interface PlannerCaptureData {
+  userId: string
+  text: string
+  createdAt: number
+  /** the phone's clock, ISO 8601 */
+  clientNow: string
+  /** as Date.getTimezoneOffset(): UTC minus local time, minutes (UTC+3 is -180) */
+  tzOffsetMin: number
+  /** the phone's logical day (days start at 4 AM) */
+  localDay: string
+  status: PlannerCaptureStatus
+  claimedBy?: string
+  claimedAt?: number
+  result?: PlannerCaptureResult
+}
+
+/**
+ * 'board_card': all that the server and the phone may know about a Board card. Build it with a
+ * function that copies these fields one by one; never spread a BoardCard into it. Only the PC that
+ * owns the card writes it, and other PCs do not apply it.
+ */
+export interface BoardCardPublic {
+  id: string
+  title: string
+  status: 'queue' | 'working' | 'waiting' | 'review' | 'done'
+  needsMe: boolean
+  waitingKind: 'question' | 'permission' | 'error' | 'stopped' | null
+  plannerTaskId: string | null
+  /** filled in by the server from the owning device */
+  deviceName: string
+  updatedAt: number
+}
+
+/**
+ * Which fields of a planner record change together. Each group has its own clock in fieldHlc and the
+ * later clock wins; deletion ('deleted') beats every edit and is never undone. Fields in no group
+ * (source, seriesId, seriesDay, createdAt) are set when the record is created.
+ * planner_capture follows its status and board_card its record clock: neither has groups.
+ */
+export const PLANNER_FIELD_GROUPS = {
+  planner_task: {
+    title: ['title'],
+    slot: ['day', 'startMin', 'durationMin'],
+    rank: ['rank'],
+    done: ['done'],
+    fixed: ['fixed'],
+    meta: ['icon', 'color', 'category', 'notes'],
+    /** PCs only: the server refuses it from a phone or browser */
+    verdict: ['verdict', 'verdictFor'],
+  },
+  planner_series: {
+    template: ['title', 'icon', 'color', 'startMin', 'durationMin', 'fixed', 'category', 'notes'],
+    rule: ['startDay', 'rule'],
+    skips: ['skipDays'],
+  },
+  planner_suggestion: {
+    content: ['title', 'icon', 'kind', 'day', 'startMin', 'durationMin', 'fixed', 'needsResearch', 'optional', 'source'],
+  },
+} as const
+
+// ---- Planner REST (/api/planner/*), for the phone ----
+
+export interface PlannerTaskView extends Omit<PlannerTaskData, 'userId'> {
+  id: string
+  /** an occurrence made from its series, not stored yet: send seriesId and seriesDay when changing it */
+  virtual: boolean
+}
+
+export interface PlannerSuggestionView extends Omit<PlannerSuggestionData, 'userId'> {
+  id: string
+}
+
+export interface PlannerCaptureView {
+  id: string
+  text: string
+  createdAt: number
+  localDay: string
+  status: PlannerCaptureStatus
+  result: PlannerCaptureResult | null
+}
+
+/** GET /api/planner/day?day= */
+export interface PlannerDayResponse {
+  day: string
+  /** tasks of the day that have a time, by start */
+  scheduled: PlannerTaskView[]
+  /** tasks without a day, and tasks of this day without a time, by rank */
+  inbox: PlannerTaskView[]
+  suggestions: PlannerSuggestionView[]
+  /** waiting captures, and those of the last 7 days */
+  captures: PlannerCaptureView[]
+}
+
+/** GET /api/planner/range?from&to (at most 62 days) */
+export interface PlannerRangeResponse {
+  from: string
+  to: string
+  tasks: PlannerTaskView[]
+}
+
+/** GET /api/planner/board */
+export interface PlannerBoardResponse {
+  cards: BoardCardPublic[]
 }

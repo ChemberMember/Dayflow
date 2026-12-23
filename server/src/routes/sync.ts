@@ -11,6 +11,7 @@ export const HEARTBEAT_MS = 25_000
 const PullQueryZ = z.object({
   cursor: z.coerce.number().int().min(0).default(0),
   limit: z.coerce.number().int().min(1).max(MAX_PULL).default(MAX_PULL),
+  only: z.enum(['planner']).optional(),
 })
 
 export async function syncRoutes(app: FastifyInstance, ctx: Ctx) {
@@ -27,7 +28,7 @@ export async function syncRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get('/api/sync/pull', async (req) => {
     const auth = await authenticate(ctx, req, { deviceOnly: true })
     const q = parse(PullQueryZ, req.query)
-    return pull(ctx.db, auth.userId, q.cursor, q.limit)
+    return pull(ctx.db, auth.userId, q.cursor, q.limit, q.only)
   })
 
   // Server-Sent Events. Device token (desktop) or session cookie (dashboard EventSource).

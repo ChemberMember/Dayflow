@@ -110,6 +110,41 @@ test('browser Google sign-in verifies the web audience and creates a cookie sess
   assert.equal(first.statusCode, 200, 'the earlier browser session stays valid')
 })
 
+test('a phone session lasts 30 days on its own device and ends when that device is revoked', async () => {
+  const audience = 'web-client.apps.googleusercontent.com'
+  const credential = await google.idToken({ sub: 'g-phone', email: 'phone@velesagro.pl', name: 'Phone User' }, audience)
+  const signIn = async (phone?: boolean) => {
+    const r = await api(t, null, 'POST', '/api/auth/google/web', { credential, ...(phone ? { phone } : {}) })
+    assert.equal(r.status, 200, JSON.stringify(r.body))
+    const header = String(r.headers['set-cookie'])
+    return { header, cookie: header.split(';')[0] }
+  }
+  const browser = await signIn()
+  const phone = await signIn(true)
+  assert.match(browser.header, /Max-Age=43200/)
+  assert.match(phone.header, /Max-Age=2592000/)
+  assert.match(phone.header, /HttpOnly/)
+  assert.match(phone.header, /SameSite=Strict/)
+
+  const me = (cookie: string) => t.app.inject({ url: '/api/me', headers: { cookie } })
+  const devices = (await me(phone.cookie)).json().devices as { id: string; platform: string }[]
+  assert.deepEqual(devices.map((d) => d.platform).sort(), ['web', 'web-phone'])
+  const phoneId = devices.find((d) => d.platform === 'web-phone')!.id
+
+  const now = t.clock.now
+  t.clock.now = now + 29 * 86_400_000
+  assert.equal((await me(phone.cookie)).statusCode, 200)
+  assert.equal((await me(browser.cookie)).statusCode, 401, 'the browser session is still 12 hours')
+  t.clock.now = now + 31 * 86_400_000
+  assert.equal((await me(phone.cookie)).statusCode, 401)
+  t.clock.now = now
+
+  const revoked = await t.app.inject({ method: 'DELETE', url: `/api/devices/${phoneId}`, headers: { cookie: browser.cookie } })
+  assert.equal(revoked.statusCode, 200)
+  assert.equal((await me(phone.cookie)).statusCode, 401)
+  assert.equal((await me(browser.cookie)).statusCode, 200)
+})
+
 test('migration 005 keeps one web device per user and moves references to it', async () => {
   const pc = await devLogin(t, 'dupes@velesagro.pl', 'Mac')
   const web = async (seenMinutesAgo: number, revoked = false) => (await t.db.query<{ id: string }>(

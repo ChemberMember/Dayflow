@@ -2,6 +2,8 @@
 *
 !server
 !windows/src/shared/sync-types.ts
+!windows/src/shared/planner-types.ts
+!windows/src/shared/planner-logic.ts
 !windows/src/shared/detailed.ts
 **/node_modules
 **/dist

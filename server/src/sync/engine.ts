@@ -1,6 +1,8 @@
 import type { Auth } from '../context'
 import { nextSeq, withSeqTx, type Db, type Tx } from '../db'
 import { roleAtLeast } from '../access'
+import { checkUserField, newEffects, parseData, Reject, UUID_RE, type ApplyCtx, type Effects } from './apply-common'
+import { applyBoardCard, applyCapture, applyGrouped, PLANNER_SOURCES } from './planner'
 import type { PullResponse, PushResponse, SyncChange, SyncEntity, WorkspaceRole } from '../shared'
 import { parseHlc } from '../shared'
 import { checkHlc, maxHlc } from './hlc'
@@ -19,47 +21,9 @@ import {
 export const MAX_PUSH = 1000
 export const MAX_PULL = 1000
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/
 
-class Reject extends Error {
-  constructor(public readonly reason: string) {
-    super(reason)
-  }
-}
-
-/** Side effects collected while applying a batch; processed once before commit. */
-export interface Effects {
-  /** users whose devices must pull */
-  notifyUsers: Set<string>
-  /** cards whose projection must be rebuilt */
-  cards: Set<string>
-  /** projects whose projection must be rebuilt entirely */
-  projects: Set<string>
-  /** (project, user) pairs to rebuild */
-  projectUsers: Map<string, Set<string>>
-  /** workspaces whose members must pull (project / project_member changes) */
-  workspaces: Set<string>
-  /** projects whose team feed changed (SSE `feed` event to workspace members) */
-  feedProjects: Set<string>
-}
-
-export const newEffects = (): Effects => ({
-  notifyUsers: new Set(),
-  cards: new Set(),
-  projects: new Set(),
-  projectUsers: new Map(),
-  workspaces: new Set(),
-  feedProjects: new Set(),
-})
-
-interface ApplyCtx {
-  tx: Tx
-  auth: Auth
-  now: number
-  fx: Effects
-  roles: Map<string, WorkspaceRole | null>
-}
+export { newEffects, type Effects }
 
 async function roleIn(c: ApplyCtx, workspaceId: string): Promise<WorkspaceRole | null> {
   if (!c.roles.has(workspaceId)) {
@@ -78,7 +42,22 @@ const ORDER: Record<SyncEntity, number> = {
   standup: 5,
   day_goal: 6,
   user_doc: 7,
+  planner_series: 8,
+  planner_task: 9,
+  planner_suggestion: 10,
+  planner_capture: 11,
+  board_card: 12,
 }
+
+/** Entities whose changes may carry fieldHlc. */
+const FIELD_HLC_ENTITIES: ReadonlySet<SyncEntity> = new Set([
+  'card',
+  'planner_task',
+  'planner_series',
+  'planner_suggestion',
+  'planner_capture',
+  'board_card',
+])
 
 // ------------------------------------------------------------------------------------------------
 // push
@@ -136,7 +115,7 @@ function precheck(ch: SyncChange, auth: Auth, now: number): string | null {
   if (h === 'future') return 'hlc_in_future'
   if (parseHlc(ch.hlc)!.deviceId !== ch.deviceId) return 'hlc_device_mismatch'
   if (ch.fieldHlc) {
-    if (ch.entity !== 'card') return 'field_hlc_not_allowed'
+    if (!FIELD_HLC_ENTITIES.has(ch.entity)) return 'field_hlc_not_allowed'
     for (const v of Object.values(ch.fieldHlc)) {
       const f = checkHlc(v, now)
       if (f === 'invalid') return 'invalid_hlc'
@@ -164,17 +143,15 @@ async function apply(c: ApplyCtx, ch: SyncChange): Promise<void> {
       return applyProject(c, ch)
     case 'project_member':
       return applyProjectMember(c, ch)
+    case 'planner_task':
+    case 'planner_series':
+    case 'planner_suggestion':
+      return applyGrouped(c, ch.entity, ch)
+    case 'planner_capture':
+      return applyCapture(c, ch)
+    case 'board_card':
+      return applyBoardCard(c, ch)
   }
-}
-
-function parseData<T>(schema: { safeParse(v: unknown): { success: boolean; data?: T } }, data: unknown): T {
-  const r = schema.safeParse(data ?? {})
-  if (!r.success) throw new Reject('invalid_data')
-  return r.data as T
-}
-
-function checkUserField(c: ApplyCtx, data: Record<string, unknown> | undefined) {
-  if (data && data.userId !== undefined && data.userId !== c.auth.userId) throw new Reject('user_mismatch')
 }
 
 // ---- cards: analysis fields owned by the generating device, user fields merged per field ----
@@ -687,6 +664,17 @@ export async function writeProjectMember(
   }
 }
 
+/** A write made by the server itself (planner REST): one transaction; a Reject rolls all of it back. */
+export async function serverWrite<T>(db: Db, auth: Auth, now: number, fn: (c: ApplyCtx) => Promise<T>): Promise<{ result: T; effects: Effects }> {
+  const fx = newEffects()
+  const result = await withSeqTx(db, async (tx) => {
+    const out = await fn({ tx, auth, now, fx, roles: new Map(), phone: true })
+    await processEffects(tx, fx)
+    return out
+  })
+  return { result, effects: fx }
+}
+
 /** Rebuilds the projection and resolves notification targets. Runs inside the write transaction. */
 export async function processEffects(tx: Tx, fx: Effects): Promise<void> {
   if (fx.cards.size) {
@@ -764,7 +752,7 @@ const docChange =
     data: { userId: r.user_id, [key]: r[key], payload: r.payload },
   })
 
-const SOURCES: { sql: string; map: RowMapper }[] = [
+const SOURCES: { sql: string; map: RowMapper; planner?: boolean }[] = [
   { sql: `SELECT * FROM cards WHERE user_id = $1 AND server_seq > $2 ORDER BY server_seq LIMIT $3`, map: cardChange },
   {
     sql: `SELECT * FROM card_projects WHERE user_id = $1 AND server_seq > $2 ORDER BY server_seq LIMIT $3`,
@@ -826,13 +814,14 @@ const SOURCES: { sql: string; map: RowMapper }[] = [
       data: { projectId: r.project_id, userId: r.user_id, shareLevel: r.share_level },
     }),
   },
+  ...PLANNER_SOURCES,
 ]
 
-export async function pull(db: Db, userId: string, cursor: number, limit: number): Promise<PullResponse> {
+export async function pull(db: Db, userId: string, cursor: number, limit: number, only?: 'planner'): Promise<PullResponse> {
   const n = Math.max(1, Math.min(MAX_PULL, limit))
   // Each source returns its n+1 smallest rows past the cursor; the global n smallest are among them.
   const rows: { seq: number; change: SyncChange }[] = []
-  const results = await Promise.all(SOURCES.map((s) => db.query(s.sql, [userId, cursor, n + 1]).then((r) => ({ s, r }))))
+  const results = await Promise.all(SOURCES.filter((s) => !only || s.planner).map((s) => db.query(s.sql, [userId, cursor, n + 1]).then((r) => ({ s, r }))))
   for (const { s, r } of results) for (const row of r.rows) rows.push({ seq: Number(row.server_seq), change: s.map(row) })
   rows.sort((a, b) => a.seq - b.seq)
   const page = rows.slice(0, n)

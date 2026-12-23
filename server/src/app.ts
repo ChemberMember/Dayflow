@@ -12,6 +12,7 @@ import { HttpError } from './http'
 import { authRoutes } from './routes/auth'
 import { meRoutes } from './routes/me'
 import { odooAdminRoutes } from './routes/odoo-admin'
+import { plannerRoutes } from './routes/planner'
 import { syncRoutes } from './routes/sync'
 import { teamRoutes } from './routes/team'
 import { timesheetRoutes } from './routes/timesheets'
@@ -87,6 +88,7 @@ export async function buildApp(deps: AppDeps): Promise<{ app: FastifyInstance; c
   await app.register(async (r) => meRoutes(r, ctx))
   await app.register(async (r) => workspaceRoutes(r, ctx))
   await app.register(async (r) => syncRoutes(r, ctx))
+  await app.register(async (r) => plannerRoutes(r, ctx))
   await app.register(async (r) => teamRoutes(r, ctx))
   await app.register(async (r) => timesheetRoutes(r, ctx))
   await app.register(async (r) => odooAdminRoutes(r, ctx))

@@ -9,6 +9,8 @@ import { addMembership } from '../access'
 
 export const SESSION_COOKIE = 'df_session'
 export const SESSION_TTL_S = 12 * 3600
+/** A phone that asked to stay signed in (device `web-phone`); revoking the device ends it. */
+export const PHONE_SESSION_TTL_S = 30 * 24 * 3600
 
 const secretKey = (ctx: Ctx) => new TextEncoder().encode(ctx.config.JWT_SECRET)
 
@@ -120,22 +122,22 @@ async function bootstrapAdmin(ctx: Ctx, tx: Queryable, userId: string, email: st
   await addMembership(tx, ws.id, userId, 'owner')
 }
 
-export async function issueSession(ctx: Ctx, auth: { userId: string; deviceId: string }): Promise<string> {
+export async function issueSession(ctx: Ctx, auth: { userId: string; deviceId: string }, ttlS = SESSION_TTL_S): Promise<string> {
   return new SignJWT({ did: auth.deviceId, typ: 'web' })
     .setProtectedHeader({ alg: 'HS256' })
     .setSubject(auth.userId)
     .setIssuedAt(Math.floor(ctx.now() / 1000))
-    .setExpirationTime(Math.floor(ctx.now() / 1000) + SESSION_TTL_S)
+    .setExpirationTime(Math.floor(ctx.now() / 1000) + ttlS)
     .sign(secretKey(ctx))
 }
 
-export function setSessionCookie(ctx: Ctx, reply: FastifyReply, jwt: string): void {
+export function setSessionCookie(ctx: Ctx, reply: FastifyReply, jwt: string, ttlS = SESSION_TTL_S): void {
   reply.setCookie(SESSION_COOKIE, jwt, {
     httpOnly: true,
     sameSite: 'strict',
     secure: ctx.config.PUBLIC_URL.startsWith('https:'),
     path: '/',
-    maxAge: SESSION_TTL_S,
+    maxAge: ttlS,
   })
 }
 

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
-import { authenticate, issueSession, SESSION_COOKIE, setSessionCookie, signIn } from '../auth/auth'
+import { authenticate, issueSession, PHONE_SESSION_TTL_S, SESSION_COOKIE, SESSION_TTL_S, setSessionCookie, signIn } from '../auth/auth'
 import { exchangeCode, isLoopbackRedirect, verifyIdToken } from '../auth/google'
 import type { Ctx } from '../context'
 import { randomToken, sha256 } from '../crypto'
@@ -31,7 +31,7 @@ export async function authRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get('/api/auth/google/config', async () => ({ clientId: ctx.config.GOOGLE_CLIENT_ID, webClientId: ctx.config.GOOGLE_WEB_CLIENT_ID, devAuth: ctx.config.DEV_AUTH }))
 
   app.post('/api/auth/google/web', { config: AUTH_LIMIT }, async (req, reply) => {
-    const { credential } = parse(z.object({ credential: z.string().min(100).max(10000) }), req.body)
+    const { credential, phone } = parse(z.object({ credential: z.string().min(100).max(10000), phone: z.boolean().optional() }), req.body)
     if (req.headers.origin) {
       const allowed = new URL(ctx.config.PUBLIC_URL).origin
       const sameHost = `${req.protocol}://${req.headers.host}`
@@ -44,9 +44,11 @@ export async function authRoutes(app: FastifyInstance, ctx: Ctx) {
       name: id.name,
       avatarUrl: id.picture,
       googleSub: id.sub,
-      device: { name: 'Web Dashboard', platform: 'web', reuse: true },
+      // a phone is a device of its own, so it can be revoked without signing the computer's browser out
+      device: phone ? { name: 'Phone', platform: 'web-phone', reuse: true } : { name: 'Web Dashboard', platform: 'web', reuse: true },
     })
-    setSessionCookie(ctx, reply, await issueSession(ctx, { userId: signed.user.id, deviceId: signed.device.id }))
+    const ttl = phone ? PHONE_SESSION_TTL_S : SESSION_TTL_S
+    setSessionCookie(ctx, reply, await issueSession(ctx, { userId: signed.user.id, deviceId: signed.device.id }, ttl), ttl)
     return { ok: true }
   })
 

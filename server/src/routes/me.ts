@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import { authenticate, deviceInfo, userInfo } from '../auth/auth'
 import type { Ctx } from '../context'
 import { IdParam, notFound, parse } from '../http'
-import type { MeResponse } from '../shared'
+import { PLANNER_FEATURE, type MeResponse } from '../shared'
 
 export async function meRoutes(app: FastifyInstance, ctx: Ctx) {
   app.get('/api/me', async (req): Promise<MeResponse & { via: string; currentDeviceId: string }> => {
@@ -22,6 +22,7 @@ export async function meRoutes(app: FastifyInstance, ctx: Ctx) {
       user: userInfo(u.rows[0]),
       devices: d.rows.map((r) => deviceInfo(r, auth.deviceId)),
       workspaces: w.rows.map((r) => ({ id: r.id, name: r.name, role: r.role })),
+      features: [PLANNER_FEATURE],
       via: auth.via,
       currentDeviceId: auth.deviceId,
     }
